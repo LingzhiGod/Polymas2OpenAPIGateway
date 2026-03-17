@@ -22,6 +22,7 @@
 - `POLYMAS_APP_KEY` Polymas 分配的 appKey
 - `POLYMAS_AUTH_PREFIX` 默认空字符串（即 `Authorization: <token>`）
 - `REQUEST_TIMEOUT` 请求超时（秒）
+- `SERVER_PORT` 服务端口（默认 `8080`）
 - `ADMIN_API_KEY` 管理接口密钥（必填）
 - `GATEWAY_DB_PATH` sqlite 文件路径（Docker 推荐 `/app/data/gateway.db`）
 
@@ -31,7 +32,7 @@
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-uvicorn polymas_openai_gateway.main:app --host 0.0.0.0 --port 8080
+uvicorn polymas_openai_gateway.main:app --host 0.0.0.0 --port ${SERVER_PORT:-8080}
 ```
 
 ## 示例
@@ -39,7 +40,7 @@ uvicorn polymas_openai_gateway.main:app --host 0.0.0.0 --port 8080
 ### Chat Completions
 
 ```bash
-curl -s http://127.0.0.1:8080/v1/chat/completions \
+curl -s http://127.0.0.1:${SERVER_PORT:-8080}/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
     "model": "gpt-4o",
@@ -53,7 +54,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 ### Embeddings
 
 ```bash
-curl -s http://127.0.0.1:8080/v1/embeddings \
+curl -s http://127.0.0.1:${SERVER_PORT:-8080}/v1/embeddings \
   -H 'Content-Type: application/json' \
   -d '{
     "model": "m3e",
@@ -65,7 +66,7 @@ curl -s http://127.0.0.1:8080/v1/embeddings \
 ### Models
 
 ```bash
-curl -s http://127.0.0.1:8080/v1/models
+curl -s http://127.0.0.1:${SERVER_PORT:-8080}/v1/models
 ```
 
 注意：`/v1/*` 需要网关 API Key 鉴权，支持如下任一方式：
@@ -80,7 +81,7 @@ curl -s http://127.0.0.1:8080/v1/models
 ### 创建 API Key
 
 ```bash
-curl -s http://127.0.0.1:8080/admin/api-keys \
+curl -s http://127.0.0.1:${SERVER_PORT:-8080}/admin/api-keys \
   -H "x-admin-key: your_admin_key" \
   -H "Content-Type: application/json" \
   -d '{"name":"team-a"}'
@@ -89,21 +90,21 @@ curl -s http://127.0.0.1:8080/admin/api-keys \
 ### 列出 API Key
 
 ```bash
-curl -s http://127.0.0.1:8080/admin/api-keys \
+curl -s http://127.0.0.1:${SERVER_PORT:-8080}/admin/api-keys \
   -H "x-admin-key: your_admin_key"
 ```
 
 ### 吊销 API Key
 
 ```bash
-curl -s -X DELETE http://127.0.0.1:8080/admin/api-keys/<key_id> \
+curl -s -X DELETE http://127.0.0.1:${SERVER_PORT:-8080}/admin/api-keys/<key_id> \
   -H "x-admin-key: your_admin_key"
 ```
 
 ### 用量统计
 
 ```bash
-curl -s "http://127.0.0.1:8080/admin/usage/summary" \
+curl -s "http://127.0.0.1:${SERVER_PORT:-8080}/admin/usage/summary" \
   -H "x-admin-key: your_admin_key"
 ```
 
@@ -115,7 +116,7 @@ curl -s "http://127.0.0.1:8080/admin/usage/summary" \
 ### 时间序列统计
 
 ```bash
-curl -s "http://127.0.0.1:8080/admin/usage/timeseries?interval=day" \
+curl -s "http://127.0.0.1:${SERVER_PORT:-8080}/admin/usage/timeseries?interval=day" \
   -H "x-admin-key: your_admin_key"
 ```
 
@@ -126,7 +127,7 @@ curl -s "http://127.0.0.1:8080/admin/usage/timeseries?interval=day" \
 打开：
 
 ```text
-http://127.0.0.1:8080/admin/ui
+http://127.0.0.1:${SERVER_PORT:-8080}/admin/ui
 ```
 
 页面功能：
