@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gateway Admin Console</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg: #f4f1ea;
+      --panel: #fffdf8;
+      --line: #d8cfbf;
+      --ink: #1b1c20;
+      --muted: #5b6069;
+      --accent: #c45a17;
+      --accent-2: #007a78;
+      --danger: #a92222;
+      --radius: 14px;
+      --shadow: 0 10px 25px rgba(0, 0, 0, .08);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Space Grotesk", sans-serif;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at 100% 0%, #f0d7c3 0%, transparent 35%),
+        radial-gradient(circle at 0% 100%, #c9e8e7 0%, transparent 35%),
+        var(--bg);
+      min-height: 100vh;
+    }
+    .wrap { max-width: 1200px; margin: 0 auto; padding: 24px 16px 48px; }
+    h1 { margin: 0 0 10px; font-size: 30px; letter-spacing: .3px; }
+    .muted { color: var(--muted); }
+    .topbar {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 12px;
+      align-items: center;
+      margin-bottom: 16px;
+    }
+    .cards {
+      display: grid;
+      gap: 12px;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      margin: 16px 0;
+    }
+    .card, .panel {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+    }
+    .card { padding: 16px; }
+    .label { font-size: 12px; color: var(--muted); }
+    .value { font-size: 28px; margin-top: 4px; font-family: "IBM Plex Mono", monospace; }
+    .grid {
+      display: grid;
+      gap: 12px;
+      grid-template-columns: 1.4fr 1fr;
+    }
+    .panel { padding: 16px; }
+    .panel h2 { margin: 0 0 12px; font-size: 18px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    input, select, textarea, button {
+      font: inherit;
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      padding: 10px 12px;
+      background: #fff;
+    }
+    textarea { min-height: 96px; width: 100%; resize: vertical; }
+    button {
+      cursor: pointer;
+      background: var(--ink);
+      color: #fff;
+      border: 0;
+      transition: .2s ease;
+    }
+    button:hover { transform: translateY(-1px); }
+    button.alt { background: var(--accent-2); }
+    button.warn { background: var(--danger); }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { border-bottom: 1px solid var(--line); padding: 10px 8px; text-align: left; }
+    th { color: var(--muted); font-weight: 500; }
+    .mono { font-family: "IBM Plex Mono", monospace; font-size: 12px; }
+    .hint { margin-top: 8px; font-size: 12px; color: var(--muted); }
+    .output {
+      white-space: pre-wrap;
+      background: #111;
+      color: #e9ffef;
+      border-radius: 10px;
+      padding: 10px;
+      font-size: 13px;
+      min-height: 120px;
+      font-family: "IBM Plex Mono", monospace;
+    }
+    .danger { color: var(--danger); }
+    .ok { color: #0d7f2d; }
+    @media (max-width: 980px) {
+      .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid { grid-template-columns: 1fr; }
+      .topbar { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div>
+        <h1>Polymas Gateway Console</h1>
+        <div class="muted">可视化管理 API Key、Token 消耗与对话联调</div>
+      </div>
+      <div class="row">
+        <input id="adminKey" placeholder="x-admin-key" style="min-width:260px" />
+        <button onclick="saveAdminKey()">连接后台</button>
+      </div>
+    </div>
+
+    <div class="cards">
+      <div class="card"><div class="label">总请求数</div><div id="cRequests" class="value">-</div></div>
+      <div class="card"><div class="label">成功请求</div><div id="cSuccess" class="value">-</div></div>
+      <div class="card"><div class="label">失败请求</div><div id="cFail" class="value">-</div></div>
+      <div class="card"><div class="label">总 Tokens</div><div id="cTokens" class="value">-</div></div>
+    </div>
+
+    <div class="grid">
+      <section class="panel">
+        <h2>使用量趋势</h2>
+        <div class="row" style="margin-bottom:10px;">
+          <select id="tsInterval">
+            <option value="day">按天</option>
+            <option value="hour">按小时</option>
+          </select>
+          <input id="fromTs" type="number" placeholder="from_ts(秒)" />
+          <input id="toTs" type="number" placeholder="to_ts(秒)" />
+          <button class="alt" onclick="loadUsage()">刷新图表</button>
+        </div>
+        <canvas id="usageChart" height="120"></canvas>
+      </section>
+
+      <section class="panel">
+        <h2>API Key 管理</h2>
+        <div class="row" style="margin-bottom:10px;">
+          <input id="newKeyName" placeholder="新 key 名称，如 team-a" style="flex:1" />
+          <button onclick="createKey()">创建</button>
+          <button class="alt" onclick="loadKeys()">刷新</button>
+        </div>
+        <div id="createdKey" class="hint"></div>
+        <table>
+          <thead><tr><th>Key ID</th><th>名称</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody id="keyTbody"></tbody>
+        </table>
+      </section>
+    </div>
+
+    <section class="panel" style="margin-top:12px;">
+      <h2>对话测试</h2>
+      <div class="row" style="margin-bottom:10px;">
+        <input id="testApiKey" placeholder="gateway api key (sk-gw-...)" style="flex:1;min-width:280px" />
+        <input id="testModel" value="gpt-4o-mini" placeholder="model" />
+        <button onclick="runChatTest()">发送测试</button>
+      </div>
+      <textarea id="testPrompt" placeholder="输入测试问题">请回复：管理台联调成功</textarea>
+      <div id="chatStatus" class="hint"></div>
+      <div id="chatOutput" class="output" style="margin-top:10px"></div>
+    </section>
+  </div>
+
+<script>
+let chart;
+
+function adminHeaders() {
+  const key = (localStorage.getItem('adminKey') || '').trim();
+  if (!key) throw new Error('请先输入并保存 admin key');
+  return { 'x-admin-key': key, 'Content-Type': 'application/json' };
+}
+
+function setText(id, v) { document.getElementById(id).textContent = v; }
+
+function saveAdminKey() {
+  const v = document.getElementById('adminKey').value.trim();
+  if (!v) return;
+  localStorage.setItem('adminKey', v);
+  loadAll();
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(path, options);
+  const text = await res.text();
+  let body;
+  try { body = JSON.parse(text); } catch { body = { raw: text }; }
+  if (!res.ok) throw new Error(body?.error?.message || JSON.stringify(body));
+  return body;
+}
+
+function toQuery(obj) {
+  const q = new URLSearchParams();
+  Object.entries(obj).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && `${v}`.trim() !== '') q.append(k, v);
+  });
+  const s = q.toString();
+  return s ? `?${s}` : '';
+}
+
+async function loadUsage() {
+  try {
+    const interval = document.getElementById('tsInterval').value;
+    const fromTs = document.getElementById('fromTs').value;
+    const toTs = document.getElementById('toTs').value;
+
+    const summary = await api('/admin/usage/summary' + toQuery({ from_ts: fromTs, to_ts: toTs }), {
+      headers: adminHeaders()
+    });
+    const t = summary.total || {};
+    setText('cRequests', t.requests ?? 0);
+    setText('cSuccess', t.successful_requests ?? 0);
+    setText('cFail', t.failed_requests ?? 0);
+    setText('cTokens', t.total_tokens ?? 0);
+
+    const ts = await api('/admin/usage/timeseries' + toQuery({ interval, from_ts: fromTs, to_ts: toTs }), {
+      headers: adminHeaders()
+    });
+
+    const labels = ts.points.map(x => x.bucket);
+    const tokens = ts.points.map(x => x.total_tokens);
+    const requests = ts.points.map(x => x.requests);
+
+    if (chart) chart.destroy();
+    chart = new Chart(document.getElementById('usageChart'), {
+      type: 'line',
+      data: {
+        labels,
+        datasets: [
+          { label: 'Total Tokens', data: tokens, borderColor: '#c45a17', backgroundColor: 'rgba(196,90,23,.12)', yAxisID: 'y' },
+          { label: 'Requests', data: requests, borderColor: '#007a78', backgroundColor: 'rgba(0,122,120,.12)', yAxisID: 'y1' }
+        ]
+      },
+      options: {
+        responsive: true,
+        interaction: { mode: 'index', intersect: false },
+        scales: {
+          y: { type: 'linear', position: 'left' },
+          y1: { type: 'linear', position: 'right', grid: { drawOnChartArea: false } }
+        }
+      }
+    });
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function loadKeys() {
+  try {
+    const data = await api('/admin/api-keys', { headers: adminHeaders() });
+    const tbody = document.getElementById('keyTbody');
+    tbody.innerHTML = '';
+    (data.data || []).forEach(k => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td class="mono">${k.id}</td>
+        <td>${k.name}</td>
+        <td>${k.revoked_at ? '<span class="danger">revoked</span>' : '<span class="ok">active</span>'}</td>
+        <td>${k.revoked_at ? '' : `<button class="warn" onclick="revokeKey('${k.id}')">吊销</button>`}</td>
+      `;
+      tbody.appendChild(tr);
+    });
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function createKey() {
+  try {
+    const name = document.getElementById('newKeyName').value.trim();
+    if (!name) return alert('请输入名称');
+    const data = await api('/admin/api-keys', {
+      method: 'POST',
+      headers: adminHeaders(),
+      body: JSON.stringify({ name })
+    });
+    document.getElementById('createdKey').innerHTML = `已创建：<span class="mono">${data.id}</span>，明文 Key：<span class="mono">${data.key}</span>`;
+    document.getElementById('testApiKey').value = data.key;
+    loadKeys();
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function revokeKey(id) {
+  if (!confirm('确认吊销该 Key？')) return;
+  try {
+    await api('/admin/api-keys/' + id, { method: 'DELETE', headers: adminHeaders() });
+    loadKeys();
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function runChatTest() {
+  const apiKey = document.getElementById('testApiKey').value.trim();
+  const model = document.getElementById('testModel').value.trim() || 'gpt-4o-mini';
+  const prompt = document.getElementById('testPrompt').value.trim();
+  if (!apiKey) return alert('请填写 gateway api key');
+  if (!prompt) return alert('请输入 prompt');
+
+  const status = document.getElementById('chatStatus');
+  const out = document.getElementById('chatOutput');
+  status.textContent = '请求中...';
+  out.textContent = '';
+
+  const started = Date.now();
+  try {
+    const res = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, stream: false, messages: [{ role: 'user', content: prompt }] })
+    });
+    const text = await res.text();
+    let body;
+    try { body = JSON.parse(text); } catch { body = { raw: text }; }
+    const took = Date.now() - started;
+
+    if (!res.ok) {
+      status.innerHTML = `<span class="danger">失败 (${res.status})</span> · ${took}ms`;
+      out.textContent = JSON.stringify(body, null, 2);
+      return;
+    }
+
+    status.innerHTML = `<span class="ok">成功 (${res.status})</span> · ${took}ms`;
+    out.textContent = JSON.stringify(body, null, 2);
+    loadUsage();
+  } catch (e) {
+    status.innerHTML = `<span class="danger">请求异常</span>`;
+    out.textContent = e.message;
+  }
+}
+
+function loadAll() {
+  document.getElementById('adminKey').value = localStorage.getItem('adminKey') || '';
+  loadKeys();
+  loadUsage();
+}
+
+loadAll();
+</script>
+</body>
+</html>
