@@ -12,6 +12,12 @@
 - 自动获取并缓存 Polymas `access_token`
 - 网关 API Key 管理（创建/吊销/列表）
 - 按 API Key 统计 token 用量
+- 请求追踪与原始请求排障
+
+Token 统计策略：
+- 优先使用 Polymas 上游返回的 `usage`
+- 上游未返回时，网关会对 chat/embeddings 做本地估算，尽量补齐 `prompt_tokens`、`completion_tokens`、`total_tokens`
+- 估算值用于运维统计和排障，不等同于 Polymas 官方计费值
 
 ## 环境变量
 
@@ -122,6 +128,20 @@ curl -s "http://127.0.0.1:${SERVER_PORT:-8080}/admin/usage/timeseries?interval=d
 
 `interval` 支持：`day` / `hour`
 
+### 请求追踪
+
+```bash
+curl -s "http://127.0.0.1:${SERVER_PORT:-8080}/admin/request-traces?limit=20" \
+  -H "x-admin-key: your_admin_key"
+```
+
+查看单条追踪：
+
+```bash
+curl -s "http://127.0.0.1:${SERVER_PORT:-8080}/admin/request-traces/<request_id>" \
+  -H "x-admin-key: your_admin_key"
+```
+
 ## 前端可视化管理台
 
 打开：
@@ -134,6 +154,12 @@ http://127.0.0.1:${SERVER_PORT:-8080}/admin/ui
 - API Key 可视化管理（创建/列表/吊销）
 - 用量卡片与分时趋势图（请求数与 token）
 - 对话测试（直接调用 `/v1/chat/completions`）
+- 请求追踪列表与详情（查看原始请求、上游请求、原始错误）
+
+## 排障建议
+
+所有 `/v1/*` 响应都会返回请求头 `X-Request-Id`。  
+外部项目调用失败时，先记录这个值，再到管理台或 `/admin/request-traces/<request_id>` 查询原始请求和上游返回。
 
 ## Docker 启动
 

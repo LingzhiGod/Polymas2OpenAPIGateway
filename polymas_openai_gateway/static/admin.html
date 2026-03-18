@@ -168,6 +168,22 @@
       <div id="chatStatus" class="hint"></div>
       <div id="chatOutput" class="output" style="margin-top:10px"></div>
     </section>
+
+    <section class="panel" style="margin-top:12px;">
+      <h2>请求追踪</h2>
+      <div class="row" style="margin-bottom:10px;">
+        <input id="traceRequestId" placeholder="按 request_id 查询" style="min-width:260px" />
+        <input id="traceApiKeyId" placeholder="按 api_key_id 查询" style="min-width:260px" />
+        <input id="traceLimit" type="number" value="20" placeholder="limit" style="width:110px" />
+        <button class="alt" onclick="loadTraces()">刷新追踪</button>
+      </div>
+      <table>
+        <thead><tr><th>时间</th><th>Request ID</th><th>路径</th><th>模型</th><th>状态</th><th>操作</th></tr></thead>
+        <tbody id="traceTbody"></tbody>
+      </table>
+      <div class="hint">外部项目调用时，记录响应头 <span class="mono">X-Request-Id</span>，再回这里检索。</div>
+      <div id="traceDetail" class="output" style="margin-top:10px; min-height:220px;"></div>
+    </section>
   </div>
 
 <script>
@@ -195,6 +211,15 @@ async function api(path, options = {}) {
   try { body = JSON.parse(text); } catch { body = { raw: text }; }
   if (!res.ok) throw new Error(body?.error?.message || JSON.stringify(body));
   return body;
+}
+
+async function apiWithResponse(path, options = {}) {
+  const res = await fetch(path, options);
+  const text = await res.text();
+  let body;
+  try { body = JSON.parse(text); } catch { body = { raw: text }; }
+  if (!res.ok) throw { message: body?.error?.message || JSON.stringify(body), body, res };
+  return { body, res };
 }
 
 function toQuery(obj) {
@@ -273,6 +298,44 @@ async function loadKeys() {
   }
 }
 
+async function loadTraces() {
+  try {
+    const requestId = document.getElementById('traceRequestId').value.trim();
+    const apiKeyId = document.getElementById('traceApiKeyId').value.trim();
+    const limit = document.getElementById('traceLimit').value.trim() || '20';
+    const data = await api('/admin/request-traces' + toQuery({
+      request_id: requestId,
+      api_key_id: apiKeyId,
+      limit
+    }), { headers: adminHeaders() });
+    const tbody = document.getElementById('traceTbody');
+    tbody.innerHTML = '';
+    (data.data || []).forEach(item => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>${new Date((item.created_at || 0) * 1000).toLocaleString()}</td>
+        <td class="mono">${item.request_id}</td>
+        <td>${item.path || ''}</td>
+        <td>${item.model || ''}</td>
+        <td>${item.response_status || '-'} / ${item.upstream_status || '-'}</td>
+        <td><button onclick="showTrace('${item.request_id}')">详情</button></td>
+      `;
+      tbody.appendChild(tr);
+    });
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function showTrace(requestId) {
+  try {
+    const data = await api('/admin/request-traces/' + requestId, { headers: adminHeaders() });
+    document.getElementById('traceDetail').textContent = JSON.stringify(data, null, 2);
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
 async function createKey() {
   try {
     const name = document.getElementById('newKeyName').value.trim();
@@ -314,28 +377,22 @@ async function runChatTest() {
 
   const started = Date.now();
   try {
-    const res = await fetch('/v1/chat/completions', {
+    const { body, res } = await apiWithResponse('/v1/chat/completions', {
       method: 'POST',
       headers: { 'Authorization': 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
       body: JSON.stringify({ model, stream: false, messages: [{ role: 'user', content: prompt }] })
     });
-    const text = await res.text();
-    let body;
-    try { body = JSON.parse(text); } catch { body = { raw: text }; }
     const took = Date.now() - started;
-
-    if (!res.ok) {
-      status.innerHTML = `<span class="danger">失败 (${res.status})</span> · ${took}ms`;
-      out.textContent = JSON.stringify(body, null, 2);
-      return;
-    }
-
-    status.innerHTML = `<span class="ok">成功 (${res.status})</span> · ${took}ms`;
+    const requestId = res.headers.get('x-request-id') || '-';
+    status.innerHTML = `<span class="ok">成功 (${res.status})</span> · ${took}ms · request_id: <span class="mono">${requestId}</span>`;
     out.textContent = JSON.stringify(body, null, 2);
     loadUsage();
+    loadTraces();
   } catch (e) {
-    status.innerHTML = `<span class="danger">请求异常</span>`;
-    out.textContent = e.message;
+    const took = Date.now() - started;
+    const requestId = e?.res?.headers?.get('x-request-id') || e?.body?.error?.request_id || '-';
+    status.innerHTML = `<span class="danger">失败</span> · ${took}ms · request_id: <span class="mono">${requestId}</span>`;
+    out.textContent = JSON.stringify(e?.body || { error: e.message }, null, 2);
   }
 }
 
@@ -343,6 +400,7 @@ function loadAll() {
   document.getElementById('adminKey').value = localStorage.getItem('adminKey') || '';
   loadKeys();
   loadUsage();
+  loadTraces();
 }
 
 loadAll();

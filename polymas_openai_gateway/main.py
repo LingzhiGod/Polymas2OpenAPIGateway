@@ -75,6 +75,126 @@ def _to_int(val: Any) -> Optional[int]:
         return None
 
 
+def _flatten_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: List[str] = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return " ".join(parts)
+    return str(value)
+
+
+def _estimate_text_tokens(text: str) -> int:
+    text = text or ""
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii_chars = len(text) - ascii_chars
+    approx = (ascii_chars / 4.0) + (non_ascii_chars / 1.5)
+    return max(1, int(round(approx))) if text.strip() else 0
+
+
+def _estimate_chat_prompt_tokens(messages: List[Any]) -> int:
+    total = 0
+    for message in messages:
+        total += 4
+        total += _estimate_text_tokens(message.role)
+        total += _estimate_text_tokens(_flatten_text(message.content))
+    return total + 2
+
+
+def _estimate_embedding_tokens(texts: List[str]) -> int:
+    return sum(_estimate_text_tokens(text) for text in texts)
+
+
+def _log_usage_best_effort(
+    *,
+    request_id: str,
+    api_key_id: Optional[str],
+    endpoint: str,
+    model: Optional[str],
+    prompt_tokens: Optional[int],
+    completion_tokens: Optional[int],
+    total_tokens: Optional[int],
+    estimated_prompt_tokens: Optional[int],
+    estimated_completion_tokens: Optional[int],
+    request_count: int,
+    success: bool,
+    upstream_status: Optional[int],
+) -> None:
+    resolved_prompt = prompt_tokens if prompt_tokens is not None else estimated_prompt_tokens
+    resolved_completion = completion_tokens if completion_tokens is not None else estimated_completion_tokens
+    resolved_total = total_tokens
+    if resolved_total is None and (resolved_prompt is not None or resolved_completion is not None):
+        resolved_total = (resolved_prompt or 0) + (resolved_completion or 0)
+
+    if prompt_tokens is not None or completion_tokens is not None or total_tokens is not None:
+        usage_source = "upstream"
+        if (
+            (prompt_tokens is None and estimated_prompt_tokens is not None)
+            or (completion_tokens is None and estimated_completion_tokens is not None)
+            or (total_tokens is None and resolved_total is not None)
+        ):
+            usage_source = "partial_estimated"
+    elif (
+        estimated_prompt_tokens is not None
+        or estimated_completion_tokens is not None
+        or resolved_total is not None
+    ):
+        usage_source = "estimated"
+    else:
+        usage_source = "none"
+
+    db.log_usage(
+        request_id=request_id,
+        api_key_id=api_key_id,
+        endpoint=endpoint,
+        model=model,
+        prompt_tokens=resolved_prompt,
+        completion_tokens=resolved_completion,
+        total_tokens=resolved_total,
+        usage_source=usage_source,
+        request_count=request_count,
+        success=success,
+        upstream_status=upstream_status,
+    )
+
+
+def _make_request_id() -> str:
+    return f"req_{uuid.uuid4().hex}"
+
+
+def _sanitize_headers(headers: Any) -> Dict[str, str]:
+    masked = {}
+    for key, value in headers.items():
+        if key.lower() in {"authorization", "x-api-key", "x-admin-key"}:
+            masked[key] = "***"
+        else:
+            masked[key] = value
+    return masked
+
+
+def _client_ip(request: Request) -> Optional[str]:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    if request.client:
+        return request.client.host
+    return None
+
+
+def _attach_request_id(response: Any, request_id: str) -> Any:
+    response.headers["X-Request-Id"] = request_id
+    return response
+
+
 def _extract_gateway_key(request: Request) -> Optional[str]:
     x_api_key = request.headers.get("x-api-key")
     if x_api_key:
@@ -173,34 +293,87 @@ app.mount("/assets", StaticFiles(directory=str(STATIC_DIR)), name="assets")
 async def auth_middleware(request: Request, call_next):
     path = request.url.path
     request.state.api_key_id = None
+    request.state.request_id = request.headers.get("x-request-id") or _make_request_id()
 
     if path == "/health":
         return await call_next(request)
 
     if path in {"/admin/ui", "/favicon.ico"} or path.startswith("/assets/"):
-        return await call_next(request)
+        response = await call_next(request)
+        return _attach_request_id(response, request.state.request_id)
 
     if path.startswith("/admin"):
         if not ADMIN_API_KEY:
-            return _openai_error(500, "ADMIN_API_KEY is not configured", "api_error")
+            return _attach_request_id(
+                _openai_error(500, "ADMIN_API_KEY is not configured", "api_error", request_id=request.state.request_id),
+                request.state.request_id,
+            )
         admin_header = request.headers.get("x-admin-key", "")
         if admin_header != ADMIN_API_KEY:
-            return _openai_error(401, "Invalid admin key", "authentication_error")
-        return await call_next(request)
+            return _attach_request_id(
+                _openai_error(401, "Invalid admin key", "authentication_error", request_id=request.state.request_id),
+                request.state.request_id,
+            )
+        response = await call_next(request)
+        return _attach_request_id(response, request.state.request_id)
 
     if path.startswith("/v1/"):
         gateway_key = _extract_gateway_key(request)
         if not gateway_key:
-            return _openai_error(401, "Missing API key", "authentication_error")
+            db.start_request_trace(
+                request_id=request.state.request_id,
+                api_key_id=None,
+                method=request.method,
+                path=path,
+                model=None,
+                client_ip=_client_ip(request),
+                request_headers=_sanitize_headers(request.headers),
+                request_body=None,
+                upstream_request_body=None,
+            )
+            err = _openai_error(401, "Missing API key", "authentication_error", request_id=request.state.request_id)
+            db.finish_request_trace(
+                request_id=request.state.request_id,
+                response_status=401,
+                upstream_status=None,
+                success=False,
+                error_message="Missing API key",
+                response_body=err.body.decode("utf-8", errors="ignore"),
+                upstream_response_body=None,
+            )
+            return _attach_request_id(err, request.state.request_id)
 
         key_id = db.get_active_key_id(gateway_key)
         if not key_id:
-            return _openai_error(401, "Invalid API key", "authentication_error")
+            db.start_request_trace(
+                request_id=request.state.request_id,
+                api_key_id=None,
+                method=request.method,
+                path=path,
+                model=None,
+                client_ip=_client_ip(request),
+                request_headers=_sanitize_headers(request.headers),
+                request_body=None,
+                upstream_request_body=None,
+            )
+            err = _openai_error(401, "Invalid API key", "authentication_error", request_id=request.state.request_id)
+            db.finish_request_trace(
+                request_id=request.state.request_id,
+                response_status=401,
+                upstream_status=None,
+                success=False,
+                error_message="Invalid API key",
+                response_body=err.body.decode("utf-8", errors="ignore"),
+                upstream_response_body=None,
+            )
+            return _attach_request_id(err, request.state.request_id)
 
         request.state.api_key_id = key_id
-        return await call_next(request)
+        response = await call_next(request)
+        return _attach_request_id(response, request.state.request_id)
 
-    return await call_next(request)
+    response = await call_next(request)
+    return _attach_request_id(response, request.state.request_id)
 
 
 @app.get("/health")
@@ -257,6 +430,25 @@ async def usage_timeseries(
     return JSONResponse(status_code=200, content=data)
 
 
+@app.get("/admin/request-traces")
+async def list_request_traces(
+    api_key_id: Optional[str] = None,
+    request_id: Optional[str] = None,
+    limit: int = 50,
+) -> JSONResponse:
+    limit = max(1, min(limit, 200))
+    traces = db.list_request_traces(api_key_id=api_key_id, request_id=request_id, limit=limit)
+    return JSONResponse(status_code=200, content={"data": traces})
+
+
+@app.get("/admin/request-traces/{request_id}")
+async def get_request_trace(request_id: str) -> JSONResponse:
+    trace = db.get_request_trace(request_id)
+    if not trace:
+        return _openai_error(404, "Request trace not found", "invalid_request_error", request_id=request_id)
+    return JSONResponse(status_code=200, content=trace)
+
+
 @app.get("/v1/models")
 async def list_models() -> JSONResponse:
     created = int(time.time())
@@ -288,7 +480,12 @@ async def get_model(model_id: str) -> JSONResponse:
     )
 
 
-def _openai_error(status_code: int, message: str, error_type: str = "invalid_request_error") -> JSONResponse:
+def _openai_error(
+    status_code: int,
+    message: str,
+    error_type: str = "invalid_request_error",
+    request_id: Optional[str] = None,
+) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
         content={
@@ -297,6 +494,7 @@ def _openai_error(status_code: int, message: str, error_type: str = "invalid_req
                 "type": error_type,
                 "param": None,
                 "code": None,
+                "request_id": request_id,
             }
         },
     )
@@ -316,10 +514,12 @@ def _make_chat_completion_id() -> str:
 
 @app.post("/v1/embeddings")
 async def embeddings(req: EmbeddingRequest, request: Request) -> JSONResponse:
+    request_id = request.state.request_id
     try:
         texts = _normalize_input_to_list(req.input)
     except ValueError as exc:
-        return _openai_error(400, str(exc), "invalid_request_error")
+        err = _openai_error(400, str(exc), "invalid_request_error", request_id=request_id)
+        return _attach_request_id(err, request_id)
 
     payload: Dict[str, Any] = {
         "textList": texts,
@@ -329,22 +529,47 @@ async def embeddings(req: EmbeddingRequest, request: Request) -> JSONResponse:
         payload["version"] = req.version
 
     api_key_id = request.state.api_key_id
+    estimated_prompt_tokens = _estimate_embedding_tokens(texts)
+    db.start_request_trace(
+        request_id=request_id,
+        api_key_id=api_key_id,
+        method=request.method,
+        path=request.url.path,
+        model=req.model,
+        client_ip=_client_ip(request),
+        request_headers=_sanitize_headers(request.headers),
+        request_body=req.model_dump(),
+        upstream_request_body=payload,
+    )
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         try:
             token = await token_manager.get_token(client)
         except Exception as exc:
-            db.log_usage(
+            _log_usage_best_effort(
+                request_id=request_id,
                 api_key_id=api_key_id,
                 endpoint="/v1/embeddings",
                 model=req.model,
                 prompt_tokens=None,
                 completion_tokens=None,
                 total_tokens=None,
+                estimated_prompt_tokens=estimated_prompt_tokens,
+                estimated_completion_tokens=0,
                 request_count=len(texts),
                 success=False,
                 upstream_status=500,
             )
-            return _openai_error(500, str(exc), "api_error")
+            err = _openai_error(500, str(exc), "api_error", request_id=request_id)
+            db.finish_request_trace(
+                request_id=request_id,
+                response_status=500,
+                upstream_status=500,
+                success=False,
+                error_message=str(exc),
+                response_body=err.body.decode("utf-8", errors="ignore"),
+                upstream_response_body=None,
+            )
+            return _attach_request_id(err, request_id)
 
         headers = {"Authorization": f"{POLYMAS_AUTH_PREFIX}{token}".strip(), "Content-Type": "application/json"}
 
@@ -352,45 +577,89 @@ async def embeddings(req: EmbeddingRequest, request: Request) -> JSONResponse:
         try:
             data = upstream.json()
         except Exception:
-            db.log_usage(
+            _log_usage_best_effort(
+                request_id=request_id,
                 api_key_id=api_key_id,
                 endpoint="/v1/embeddings",
                 model=req.model,
                 prompt_tokens=None,
                 completion_tokens=None,
                 total_tokens=None,
+                estimated_prompt_tokens=estimated_prompt_tokens,
+                estimated_completion_tokens=0,
                 request_count=len(texts),
                 success=False,
                 upstream_status=upstream.status_code,
             )
-            return _openai_error(502, "Upstream embedding response is not JSON", "api_error")
+            err = _openai_error(502, "Upstream embedding response is not JSON", "api_error", request_id=request_id)
+            db.finish_request_trace(
+                request_id=request_id,
+                response_status=502,
+                upstream_status=upstream.status_code,
+                success=False,
+                error_message="Upstream embedding response is not JSON",
+                response_body=err.body.decode("utf-8", errors="ignore"),
+                upstream_response_body=upstream.text,
+            )
+            return _attach_request_id(err, request_id)
 
         if upstream.status_code != 200:
-            db.log_usage(
+            _log_usage_best_effort(
+                request_id=request_id,
                 api_key_id=api_key_id,
                 endpoint="/v1/embeddings",
                 model=req.model,
                 prompt_tokens=None,
                 completion_tokens=None,
                 total_tokens=None,
+                estimated_prompt_tokens=estimated_prompt_tokens,
+                estimated_completion_tokens=0,
                 request_count=len(texts),
                 success=False,
                 upstream_status=upstream.status_code,
             )
-            return _openai_error(502, f"Upstream HTTP {upstream.status_code}: {data}", "api_error")
+            err = _openai_error(502, f"Upstream HTTP {upstream.status_code}: {data}", "api_error", request_id=request_id)
+            db.finish_request_trace(
+                request_id=request_id,
+                response_status=502,
+                upstream_status=upstream.status_code,
+                success=False,
+                error_message=f"Upstream HTTP {upstream.status_code}",
+                response_body=err.body.decode("utf-8", errors="ignore"),
+                upstream_response_body=data,
+            )
+            return _attach_request_id(err, request_id)
         if data.get("code") != 200:
-            db.log_usage(
+            _log_usage_best_effort(
+                request_id=request_id,
                 api_key_id=api_key_id,
                 endpoint="/v1/embeddings",
                 model=req.model,
                 prompt_tokens=None,
                 completion_tokens=None,
                 total_tokens=None,
+                estimated_prompt_tokens=estimated_prompt_tokens,
+                estimated_completion_tokens=0,
                 request_count=len(texts),
                 success=False,
                 upstream_status=upstream.status_code,
             )
-            return _openai_error(502, f"Upstream code {data.get('code')}: {data.get('message')}", "api_error")
+            err = _openai_error(
+                502,
+                f"Upstream code {data.get('code')}: {data.get('message')}",
+                "api_error",
+                request_id=request_id,
+            )
+            db.finish_request_trace(
+                request_id=request_id,
+                response_status=502,
+                upstream_status=upstream.status_code,
+                success=False,
+                error_message=f"Upstream code {data.get('code')}: {data.get('message')}",
+                response_body=err.body.decode("utf-8", errors="ignore"),
+                upstream_response_body=data,
+            )
+            return _attach_request_id(err, request_id)
 
         vectors = (data.get("data") or {}).get("vectors", [])
         out_data = []
@@ -403,13 +672,16 @@ async def embeddings(req: EmbeddingRequest, request: Request) -> JSONResponse:
                 }
             )
 
-        db.log_usage(
+        _log_usage_best_effort(
+            request_id=request_id,
             api_key_id=api_key_id,
             endpoint="/v1/embeddings",
             model=req.model,
             prompt_tokens=None,
             completion_tokens=None,
             total_tokens=None,
+            estimated_prompt_tokens=estimated_prompt_tokens,
+            estimated_completion_tokens=0,
             request_count=len(texts),
             success=True,
             upstream_status=upstream.status_code,
@@ -420,11 +692,21 @@ async def embeddings(req: EmbeddingRequest, request: Request) -> JSONResponse:
             "data": out_data,
             "model": req.model,
         }
-        return JSONResponse(status_code=200, content=result)
+        db.finish_request_trace(
+            request_id=request_id,
+            response_status=200,
+            upstream_status=upstream.status_code,
+            success=True,
+            error_message=None,
+            response_body=result,
+            upstream_response_body=data,
+        )
+        return _attach_request_id(JSONResponse(status_code=200, content=result), request_id)
 
 
 @app.post("/v1/chat/completions")
 async def chat_completions(req: ChatCompletionRequest, request: Request):
+    request_id = request.state.request_id
     upstream_payload: Dict[str, Any] = {
         "messages": [m.model_dump() for m in req.messages],
         "model": req.model,
@@ -438,23 +720,48 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
             upstream_payload[k] = v
 
     api_key_id = request.state.api_key_id
+    estimated_prompt_tokens = _estimate_chat_prompt_tokens(req.messages)
+    db.start_request_trace(
+        request_id=request_id,
+        api_key_id=api_key_id,
+        method=request.method,
+        path=request.url.path,
+        model=req.model,
+        client_ip=_client_ip(request),
+        request_headers=_sanitize_headers(request.headers),
+        request_body=req.model_dump(),
+        upstream_request_body=upstream_payload,
+    )
 
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         try:
             token = await token_manager.get_token(client)
         except Exception as exc:
-            db.log_usage(
+            _log_usage_best_effort(
+                request_id=request_id,
                 api_key_id=api_key_id,
                 endpoint="/v1/chat/completions",
                 model=req.model,
                 prompt_tokens=None,
                 completion_tokens=None,
                 total_tokens=None,
+                estimated_prompt_tokens=estimated_prompt_tokens,
+                estimated_completion_tokens=0,
                 request_count=1,
                 success=False,
                 upstream_status=500,
             )
-            return _openai_error(500, str(exc), "api_error")
+            err = _openai_error(500, str(exc), "api_error", request_id=request_id)
+            db.finish_request_trace(
+                request_id=request_id,
+                response_status=500,
+                upstream_status=500,
+                success=False,
+                error_message=str(exc),
+                response_body=err.body.decode("utf-8", errors="ignore"),
+                upstream_response_body=None,
+            )
+            return _attach_request_id(err, request_id)
 
         headers = {"Authorization": f"{POLYMAS_AUTH_PREFIX}{token}".strip(), "Content-Type": "application/json"}
 
@@ -463,41 +770,72 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
             try:
                 data = upstream.json()
             except Exception:
-                db.log_usage(
+                _log_usage_best_effort(
+                    request_id=request_id,
                     api_key_id=api_key_id,
                     endpoint="/v1/chat/completions",
                     model=req.model,
                     prompt_tokens=None,
                     completion_tokens=None,
                     total_tokens=None,
+                    estimated_prompt_tokens=estimated_prompt_tokens,
+                    estimated_completion_tokens=0,
                     request_count=1,
                     success=False,
                     upstream_status=upstream.status_code,
                 )
-                return _openai_error(502, "Upstream chat response is not JSON", "api_error")
+                err = _openai_error(502, "Upstream chat response is not JSON", "api_error", request_id=request_id)
+                db.finish_request_trace(
+                    request_id=request_id,
+                    response_status=502,
+                    upstream_status=upstream.status_code,
+                    success=False,
+                    error_message="Upstream chat response is not JSON",
+                    response_body=err.body.decode("utf-8", errors="ignore"),
+                    upstream_response_body=upstream.text,
+                )
+                return _attach_request_id(err, request_id)
 
             if upstream.status_code != 200:
-                db.log_usage(
+                _log_usage_best_effort(
+                    request_id=request_id,
                     api_key_id=api_key_id,
                     endpoint="/v1/chat/completions",
                     model=req.model,
                     prompt_tokens=None,
                     completion_tokens=None,
                     total_tokens=None,
+                    estimated_prompt_tokens=estimated_prompt_tokens,
+                    estimated_completion_tokens=0,
                     request_count=1,
                     success=False,
                     upstream_status=upstream.status_code,
                 )
-                return _openai_error(502, f"Upstream HTTP {upstream.status_code}: {data}", "api_error")
+                err = _openai_error(502, f"Upstream HTTP {upstream.status_code}: {data}", "api_error", request_id=request_id)
+                db.finish_request_trace(
+                    request_id=request_id,
+                    response_status=502,
+                    upstream_status=upstream.status_code,
+                    success=False,
+                    error_message=f"Upstream HTTP {upstream.status_code}",
+                    response_body=err.body.decode("utf-8", errors="ignore"),
+                    upstream_response_body=data,
+                )
+                return _attach_request_id(err, request_id)
 
             usage = data.get("usage") or {}
-            db.log_usage(
+            message_content = _flatten_text(((data.get("choices") or [{}])[0].get("message") or {}).get("content"))
+            estimated_completion_tokens = _estimate_text_tokens(message_content)
+            _log_usage_best_effort(
+                request_id=request_id,
                 api_key_id=api_key_id,
                 endpoint="/v1/chat/completions",
                 model=req.model,
                 prompt_tokens=_to_int(usage.get("prompt_tokens")),
                 completion_tokens=_to_int(usage.get("completion_tokens")),
                 total_tokens=_to_int(usage.get("total_tokens")),
+                estimated_prompt_tokens=estimated_prompt_tokens,
+                estimated_completion_tokens=estimated_completion_tokens,
                 request_count=1,
                 success=True,
                 upstream_status=upstream.status_code,
@@ -513,20 +851,32 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
                 "choices": data.get("choices", []),
                 "usage": data.get("usage"),
             }
-            return JSONResponse(status_code=200, content=result)
+            db.finish_request_trace(
+                request_id=request_id,
+                response_status=200,
+                upstream_status=upstream.status_code,
+                success=True,
+                error_message=None,
+                response_body=result,
+                upstream_response_body=data,
+            )
+            return _attach_request_id(JSONResponse(status_code=200, content=result), request_id)
 
     async def event_stream() -> AsyncGenerator[bytes, None]:
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as stream_client:
             try:
                 stream_token = await token_manager.get_token(stream_client)
             except Exception as exc:
-                db.log_usage(
+                _log_usage_best_effort(
+                    request_id=request_id,
                     api_key_id=api_key_id,
                     endpoint="/v1/chat/completions",
                     model=req.model,
                     prompt_tokens=None,
                     completion_tokens=None,
                     total_tokens=None,
+                    estimated_prompt_tokens=estimated_prompt_tokens,
+                    estimated_completion_tokens=0,
                     request_count=1,
                     success=False,
                     upstream_status=500,
@@ -534,6 +884,15 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
                 err_payload = {
                     "error": {"message": str(exc), "type": "api_error", "param": None, "code": None}
                 }
+                db.finish_request_trace(
+                    request_id=request_id,
+                    response_status=500,
+                    upstream_status=500,
+                    success=False,
+                    error_message=str(exc),
+                    response_body=err_payload,
+                    upstream_response_body=None,
+                )
                 yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n".encode("utf-8")
                 yield b"data: [DONE]\n\n"
                 return
@@ -545,6 +904,7 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
             completion_id = _make_chat_completion_id()
             created = int(time.time())
             usage_recorded = False
+            response_parts: List[str] = []
             async with stream_client.stream(
                 "POST",
                 f"{POLYMAS_BASE_URL}/ml/ops/v1/chat/completions",
@@ -553,13 +913,16 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
             ) as upstream_stream:
                 if upstream_stream.status_code != 200:
                     body = await upstream_stream.aread()
-                    db.log_usage(
+                    _log_usage_best_effort(
+                        request_id=request_id,
                         api_key_id=api_key_id,
                         endpoint="/v1/chat/completions",
                         model=req.model,
                         prompt_tokens=None,
                         completion_tokens=None,
                         total_tokens=None,
+                        estimated_prompt_tokens=estimated_prompt_tokens,
+                        estimated_completion_tokens=0,
                         request_count=1,
                         success=False,
                         upstream_status=upstream_stream.status_code,
@@ -572,6 +935,15 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
                             "code": None,
                         }
                     }
+                    db.finish_request_trace(
+                        request_id=request_id,
+                        response_status=502,
+                        upstream_status=upstream_stream.status_code,
+                        success=False,
+                        error_message=f"Upstream HTTP {upstream_stream.status_code}",
+                        response_body=err_payload,
+                        upstream_response_body=body.decode("utf-8", errors="ignore"),
+                    )
                     yield f"data: {json.dumps(err_payload, ensure_ascii=False)}\n\n".encode("utf-8")
                     yield b"data: [DONE]\n\n"
                     return
@@ -597,13 +969,17 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
                     choices = parsed.get("choices", [])
                     usage = parsed.get("usage")
                     if usage is not None and not usage_recorded:
-                        db.log_usage(
+                        estimated_completion_tokens = _estimate_text_tokens("".join(response_parts))
+                        _log_usage_best_effort(
+                            request_id=request_id,
                             api_key_id=api_key_id,
                             endpoint="/v1/chat/completions",
                             model=req.model,
                             prompt_tokens=_to_int(usage.get("prompt_tokens")),
                             completion_tokens=_to_int(usage.get("completion_tokens")),
                             total_tokens=_to_int(usage.get("total_tokens")),
+                            estimated_prompt_tokens=estimated_prompt_tokens,
+                            estimated_completion_tokens=estimated_completion_tokens,
                             request_count=1,
                             success=True,
                             upstream_status=upstream_stream.status_code,
@@ -622,6 +998,7 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
                             delta["role"] = role
                         if content is not None:
                             delta["content"] = content
+                            response_parts.append(content)
 
                         openai_choices.append(
                             {
@@ -644,18 +1021,31 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode("utf-8")
 
                 if not usage_recorded:
-                    db.log_usage(
+                    _log_usage_best_effort(
+                        request_id=request_id,
                         api_key_id=api_key_id,
                         endpoint="/v1/chat/completions",
                         model=req.model,
                         prompt_tokens=None,
                         completion_tokens=None,
                         total_tokens=None,
+                        estimated_prompt_tokens=estimated_prompt_tokens,
+                        estimated_completion_tokens=_estimate_text_tokens("".join(response_parts)),
                         request_count=1,
                         success=True,
                         upstream_status=upstream_stream.status_code,
                     )
 
+                db.finish_request_trace(
+                    request_id=request_id,
+                    response_status=200,
+                    upstream_status=upstream_stream.status_code,
+                    success=True,
+                    error_message=None,
+                    response_body={"stream": True, "content_preview": "".join(response_parts)},
+                    upstream_response_body={"stream": True, "content_preview": "".join(response_parts)},
+                )
+
                 yield b"data: [DONE]\n\n"
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    return _attach_request_id(StreamingResponse(event_stream(), media_type="text/event-stream"), request_id)
