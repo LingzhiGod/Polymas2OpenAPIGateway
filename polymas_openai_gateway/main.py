@@ -225,6 +225,7 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: Optional[int] = None
     stop: Optional[Union[str, List[str]]] = None
     user: Optional[str] = None
+    response_format: Optional[Dict[str, Any]] = None
 
 
 class EmbeddingRequest(BaseModel):
@@ -512,6 +513,40 @@ def _make_chat_completion_id() -> str:
     return f"chatcmpl-{uuid.uuid4().hex}"
 
 
+def _apply_response_format_compat(
+    messages: List[Dict[str, Any]],
+    response_format: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    if not response_format:
+        return messages
+
+    fmt_type = response_format.get("type")
+    if fmt_type in {None, "text"}:
+        return messages
+
+    compat_instruction = None
+    if fmt_type == "json_object":
+        compat_instruction = (
+            "You must return a valid JSON object only. "
+            "Do not include markdown fences, explanations, or any text outside the JSON object."
+        )
+    elif fmt_type == "json_schema":
+        json_schema = response_format.get("json_schema") or {}
+        schema_name = json_schema.get("name", "response")
+        schema_body = json_schema.get("schema") or {}
+        compat_instruction = (
+            "You must return a valid JSON object only. "
+            "Do not include markdown fences, explanations, or any text outside the JSON object. "
+            f"The JSON must follow this schema `{schema_name}`: "
+            f"{json.dumps(schema_body, ensure_ascii=False)}"
+        )
+    else:
+        raise ValueError(f"Unsupported response_format.type: {fmt_type}")
+
+    compat_message = {"role": "system", "content": compat_instruction}
+    return [compat_message, *messages]
+
+
 @app.post("/v1/embeddings")
 async def embeddings(req: EmbeddingRequest, request: Request) -> JSONResponse:
     request_id = request.state.request_id
@@ -707,8 +742,17 @@ async def embeddings(req: EmbeddingRequest, request: Request) -> JSONResponse:
 @app.post("/v1/chat/completions")
 async def chat_completions(req: ChatCompletionRequest, request: Request):
     request_id = request.state.request_id
+    try:
+        upstream_messages = _apply_response_format_compat(
+            [m.model_dump() for m in req.messages],
+            req.response_format,
+        )
+    except ValueError as exc:
+        err = _openai_error(400, str(exc), "invalid_request_error", request_id=request_id)
+        return _attach_request_id(err, request_id)
+
     upstream_payload: Dict[str, Any] = {
-        "messages": [m.model_dump() for m in req.messages],
+        "messages": upstream_messages,
         "model": req.model,
         "stream": req.stream,
         "n": req.n,
@@ -720,7 +764,10 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
             upstream_payload[k] = v
 
     api_key_id = request.state.api_key_id
-    estimated_prompt_tokens = _estimate_chat_prompt_tokens(req.messages)
+    estimated_prompt_tokens = sum(
+        4 + _estimate_text_tokens(message.get("role")) + _estimate_text_tokens(_flatten_text(message.get("content")))
+        for message in upstream_messages
+    ) + 2
     db.start_request_trace(
         request_id=request_id,
         api_key_id=api_key_id,

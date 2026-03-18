@@ -162,9 +162,15 @@
       <div class="row" style="margin-bottom:10px;">
         <input id="testApiKey" placeholder="gateway api key (sk-gw-...)" style="flex:1;min-width:280px" />
         <input id="testModel" value="gpt-4o-mini" placeholder="model" />
+        <select id="testResponseFormat">
+          <option value="text">text</option>
+          <option value="json_object">json_object</option>
+          <option value="json_schema">json_schema</option>
+        </select>
         <button onclick="runChatTest()">发送测试</button>
       </div>
       <textarea id="testPrompt" placeholder="输入测试问题">请回复：管理台联调成功</textarea>
+      <textarea id="testJsonSchema" placeholder='json_schema，仅在选择 json_schema 时生效，例如 {"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}'></textarea>
       <div id="chatStatus" class="hint"></div>
       <div id="chatOutput" class="output" style="margin-top:10px"></div>
     </section>
@@ -367,6 +373,8 @@ async function runChatTest() {
   const apiKey = document.getElementById('testApiKey').value.trim();
   const model = document.getElementById('testModel').value.trim() || 'gpt-4o-mini';
   const prompt = document.getElementById('testPrompt').value.trim();
+  const responseFormat = document.getElementById('testResponseFormat').value;
+  const jsonSchemaText = document.getElementById('testJsonSchema').value.trim();
   if (!apiKey) return alert('请填写 gateway api key');
   if (!prompt) return alert('请输入 prompt');
 
@@ -377,10 +385,22 @@ async function runChatTest() {
 
   const started = Date.now();
   try {
+    const payload = { model, stream: false, messages: [{ role: 'user', content: prompt }] };
+    if (responseFormat === 'json_object') {
+      payload.response_format = { type: 'json_object' };
+    } else if (responseFormat === 'json_schema') {
+      if (!jsonSchemaText) return alert('请输入 json schema');
+      let schema;
+      try { schema = JSON.parse(jsonSchemaText); } catch { return alert('json schema 不是合法 JSON'); }
+      payload.response_format = {
+        type: 'json_schema',
+        json_schema: { name: 'ui_schema', schema }
+      };
+    }
     const { body, res } = await apiWithResponse('/v1/chat/completions', {
       method: 'POST',
       headers: { 'Authorization': 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, stream: false, messages: [{ role: 'user', content: prompt }] })
+      body: JSON.stringify(payload)
     });
     const took = Date.now() - started;
     const requestId = res.headers.get('x-request-id') || '-';

@@ -7,6 +7,7 @@
 - `POST /v1/chat/completions`
   - 支持非流式
   - 支持流式（SSE）
+  - 支持 `response_format` 兼容层：`text` / `json_object` / `json_schema`
 - `POST /v1/embeddings`
 - `GET /v1/models`
 - 自动获取并缓存 Polymas `access_token`
@@ -176,3 +177,13 @@ docker compose up -d --build
 - OpenAI `input` -> Polymas `textList`
 - OpenAI `stream=true` -> Polymas `stream=true`
 - Polymas 流式 `message.role/content` -> OpenAI `choices[].delta`
+- OpenAI `response_format` 不直接透传给 Polymas，而是转成系统提示词注入 `messages`
+
+`response_format` 说明：
+- `text`：不做特殊处理
+- `json_object`：强制模型只输出合法 JSON object
+- `json_schema`：强制模型按给定 schema 输出 JSON object
+
+注意：
+- 这是兼容层，不是 Polymas 原生结构化输出能力
+- 结果依赖模型遵循提示词，属于 best-effort 兼容
