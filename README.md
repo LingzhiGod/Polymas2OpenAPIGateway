@@ -10,6 +10,7 @@
   - 支持 `response_format` 兼容层：`text` / `json_object` / `json_schema`
 - `POST /v1/embeddings`
 - `GET /v1/models`
+- `GET /api/v1/models`（OpenRouter 兼容模型定价接口）
 - 自动获取并缓存 Polymas `access_token`
 - 网关 API Key 管理（创建/吊销/列表）
 - 按 API Key 统计 token 用量
@@ -75,6 +76,20 @@ curl -s http://127.0.0.1:${SERVER_PORT:-8080}/v1/embeddings \
 ```bash
 curl -s http://127.0.0.1:${SERVER_PORT:-8080}/v1/models
 ```
+
+### OpenRouter Models Pricing
+
+```bash
+curl -s http://127.0.0.1:${SERVER_PORT:-8080}/api/v1/models
+```
+
+```bash
+curl -s http://127.0.0.1:${SERVER_PORT:-8080}/api/v1/models/gpt-4o-mini
+```
+
+说明：
+- 返回结构兼容 OpenRouter `models` 风格
+- 当前默认所有模型价格均为免费：`prompt/completion/image/request = "0"`
 
 注意：`/v1/*` 需要网关 API Key 鉴权，支持如下任一方式：
 

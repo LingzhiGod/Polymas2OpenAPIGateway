@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -64,6 +65,12 @@ MODELS = [
     "yi-34b-chat-200k",
     "yi-large",
 ]
+OPENROUTER_FREE_PRICING = {
+    "prompt": "0",
+    "completion": "0",
+    "image": "0",
+    "request": "0",
+}
 
 
 def _to_int(val: Any) -> Optional[int]:
@@ -112,6 +119,36 @@ def _estimate_chat_prompt_tokens(messages: List[Any]) -> int:
 
 def _estimate_embedding_tokens(texts: List[str]) -> int:
     return sum(_estimate_text_tokens(text) for text in texts)
+
+
+def _infer_context_length(model_id: str) -> int:
+    match = re.search(r"(?i)(\\d+)k", model_id)
+    if match:
+        return int(match.group(1)) * 1000
+    return 8192
+
+
+def _build_openrouter_model(model_id: str) -> Dict[str, Any]:
+    context_length = _infer_context_length(model_id)
+    return {
+        "id": model_id,
+        "name": model_id,
+        "created": int(time.time()),
+        "description": f"{model_id} via Polymas OpenAPI Gateway",
+        "context_length": context_length,
+        "architecture": {
+            "modality": "text->text",
+            "tokenizer": "unknown",
+            "instruct_type": "chat",
+        },
+        "pricing": OPENROUTER_FREE_PRICING,
+        "top_provider": {
+            "context_length": context_length,
+            "max_completion_tokens": None,
+            "is_moderated": False,
+        },
+        "per_request_limits": None,
+    }
 
 
 def _log_usage_best_effort(
@@ -448,6 +485,28 @@ async def get_request_trace(request_id: str) -> JSONResponse:
     if not trace:
         return _openai_error(404, "Request trace not found", "invalid_request_error", request_id=request_id)
     return JSONResponse(status_code=200, content=trace)
+
+
+@app.get("/api/v1/models")
+async def list_openrouter_models() -> JSONResponse:
+    data = [_build_openrouter_model(model_id) for model_id in MODELS]
+    return JSONResponse(status_code=200, content={"data": data})
+
+
+@app.get("/api/v1/models/{model_id}")
+async def get_openrouter_model(model_id: str) -> JSONResponse:
+    if model_id not in MODELS:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": {
+                    "code": 404,
+                    "message": "Model not found",
+                    "metadata": {"model_id": model_id},
+                }
+            },
+        )
+    return JSONResponse(status_code=200, content={"data": _build_openrouter_model(model_id)})
 
 
 @app.get("/v1/models")
