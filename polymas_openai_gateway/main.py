@@ -82,6 +82,23 @@ def _to_int(val: Any) -> Optional[int]:
         return None
 
 
+def _normalize_usage_dict(usage: Any) -> Optional[Dict[str, int]]:
+    if not isinstance(usage, dict):
+        return None
+    prompt_tokens = _to_int(usage.get("prompt_tokens"))
+    completion_tokens = _to_int(usage.get("completion_tokens"))
+    total_tokens = _to_int(usage.get("total_tokens"))
+    if prompt_tokens is None and completion_tokens is None and total_tokens is None:
+        return None
+    if total_tokens is None:
+        total_tokens = (prompt_tokens or 0) + (completion_tokens or 0)
+    return {
+        "prompt_tokens": prompt_tokens or 0,
+        "completion_tokens": completion_tokens or 0,
+        "total_tokens": total_tokens,
+    }
+
+
 def _flatten_text(value: Any) -> str:
     if value is None:
         return ""
@@ -930,6 +947,7 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
                 return _attach_request_id(err, request_id)
 
             usage = data.get("usage") or {}
+            normalized_usage = _normalize_usage_dict(usage)
             message_content = _flatten_text(((data.get("choices") or [{}])[0].get("message") or {}).get("content"))
             estimated_completion_tokens = _estimate_text_tokens(message_content)
             _log_usage_best_effort(
@@ -937,9 +955,9 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
                 api_key_id=api_key_id,
                 endpoint="/v1/chat/completions",
                 model=req.model,
-                prompt_tokens=_to_int(usage.get("prompt_tokens")),
-                completion_tokens=_to_int(usage.get("completion_tokens")),
-                total_tokens=_to_int(usage.get("total_tokens")),
+                prompt_tokens=_to_int((normalized_usage or {}).get("prompt_tokens")),
+                completion_tokens=_to_int((normalized_usage or {}).get("completion_tokens")),
+                total_tokens=_to_int((normalized_usage or {}).get("total_tokens")),
                 estimated_prompt_tokens=estimated_prompt_tokens,
                 estimated_completion_tokens=estimated_completion_tokens,
                 request_count=1,
@@ -955,7 +973,7 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
                 "created": created,
                 "model": req.model,
                 "choices": data.get("choices", []),
-                "usage": data.get("usage"),
+                "usage": normalized_usage,
             }
             db.finish_request_trace(
                 request_id=request_id,
@@ -1074,16 +1092,17 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
 
                     choices = parsed.get("choices", [])
                     usage = parsed.get("usage")
-                    if usage is not None and not usage_recorded:
+                    normalized_usage = _normalize_usage_dict(usage)
+                    if normalized_usage is not None and not usage_recorded:
                         estimated_completion_tokens = _estimate_text_tokens("".join(response_parts))
                         _log_usage_best_effort(
                             request_id=request_id,
                             api_key_id=api_key_id,
                             endpoint="/v1/chat/completions",
                             model=req.model,
-                            prompt_tokens=_to_int(usage.get("prompt_tokens")),
-                            completion_tokens=_to_int(usage.get("completion_tokens")),
-                            total_tokens=_to_int(usage.get("total_tokens")),
+                            prompt_tokens=_to_int(normalized_usage.get("prompt_tokens")),
+                            completion_tokens=_to_int(normalized_usage.get("completion_tokens")),
+                            total_tokens=_to_int(normalized_usage.get("total_tokens")),
                             estimated_prompt_tokens=estimated_prompt_tokens,
                             estimated_completion_tokens=estimated_completion_tokens,
                             request_count=1,
@@ -1121,8 +1140,8 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
                         "model": req.model,
                         "choices": openai_choices,
                     }
-                    if usage is not None:
-                        event["usage"] = usage
+                    if normalized_usage is not None:
+                        event["usage"] = normalized_usage
 
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode("utf-8")
 
